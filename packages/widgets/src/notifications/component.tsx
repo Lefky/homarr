@@ -1,7 +1,19 @@
 "use client";
 
-import { useMemo } from "react";
-import { ActionIcon, Avatar, Badge, Card, Flex, Group, ScrollArea, SimpleGrid, Stack, Text } from "@mantine/core";
+import { useMemo, useState } from "react";
+import {
+  ActionIcon,
+  Avatar,
+  Badge,
+  Button,
+  Card,
+  Flex,
+  Group,
+  ScrollArea,
+  SimpleGrid,
+  Stack,
+  Text,
+} from "@mantine/core";
 import { IconClock, IconExternalLink, IconTrash } from "@tabler/icons-react";
 
 import { clientApi } from "@homarr/api/client";
@@ -41,6 +53,9 @@ export default function NotificationsWidget({
   const board = useOptionalBoard();
   const interactIntegrations = useIntegrationsWithInteractAccess();
   const utils = clientApi.useUtils();
+  const [bulkDeleteState, setBulkDeleteState] = useState<
+    { status: "idle" } | { status: "confirming"; scope: string } | { status: "deleting" }
+  >({ status: "idle" });
   const deleteNotification = clientApi.widget.notifications.deleteNotification.useMutation({
     onSuccess: () => utils.widget.notifications.getNotifications.invalidate(),
     onError: () => showErrorNotification({ title: t("deleteFailed"), message: t("deleteFailedMessage") }),
@@ -61,6 +76,57 @@ export default function NotificationsWidget({
         .sort((entryA, entryB) => entryB.time.getTime() - entryA.time.getTime()),
     [notificationIntegrations],
   );
+  const deletableNotifications = sortedNotifications.filter(
+    (notification) =>
+      (notification.integrationKind === "gotify" || notification.integrationKind === "homeAssistant") &&
+      interactIntegrations.some(({ id }) => id === notification.integrationId),
+  );
+  const bulkDeleteScope = JSON.stringify(
+    deletableNotifications.map(({ integrationId, id }) => [integrationId, id]),
+  );
+  const isConfirmingBulkDelete =
+    bulkDeleteState.status === "confirming" && bulkDeleteState.scope === bulkDeleteScope;
+  const isDeletingAll = bulkDeleteState.status === "deleting";
+  // ponytail: Confirmation remains armed until the notification scope changes; add expiry if delayed confirmation must be revoked.
+  const bulkDeleteConfirmationMessage = t("deleteAllConfirmationMessage", {
+    count: String(deletableNotifications.length),
+    integrations: [...new Set(deletableNotifications.map(({ integrationName }) => integrationName))].join(", "),
+  });
+  const deleteAllNotifications = async () => {
+    setBulkDeleteState({ status: "deleting" });
+    try {
+      const results = await Promise.allSettled(
+        deletableNotifications.map(({ integrationId, id: notificationId }) =>
+          utils.client.widget.notifications.deleteNotification.mutate({ integrationId, notificationId }),
+        ),
+      );
+      if (results.some((result) => result.status === "rejected")) {
+        showErrorNotification({
+          title: t("deleteAllFailed"),
+          message: t("deleteAllFailedMessage"),
+        });
+      }
+      await utils.widget.notifications.getNotifications.invalidate();
+    } catch {
+      showErrorNotification({
+        title: t("deleteAllFailed"),
+        message: t("deleteAllFailedMessage"),
+      });
+    } finally {
+      setBulkDeleteState({ status: "idle" });
+    }
+  };
+  const handleDeleteAllNotifications = () => {
+    if (isConfirmingBulkDelete) {
+      void deleteAllNotifications();
+    } else {
+      setBulkDeleteState({ status: "confirming", scope: bulkDeleteScope });
+    }
+  };
+  const deleteOneNotification = (integrationId: string, notificationId: string) => {
+    setBulkDeleteState({ status: "idle" });
+    deleteNotification.mutate({ integrationId, notificationId });
+  };
   const failedIntegrations = notificationIntegrations.filter(
     (integration): integration is typeof integration & { error: string } => Boolean(integration.error),
   );
@@ -85,7 +151,26 @@ export default function NotificationsWidget({
 
   return (
     <ScrollArea className="scroll-area-w100" w="100%" h="100%" p={isDense ? 4 : "xs"}>
-      <Stack w="100%" gap={isAdvanced ? "xs" : "sm"}>
+      <Stack w="100%" gap="xs">
+        <Group justify="flex-end" gap="xs" h={24} wrap="nowrap" preventGrowOverflow={false}>
+          {deletableNotifications.length > 0 && (
+            <Button
+              size="compact-xs"
+              variant={isConfirmingBulkDelete ? "filled" : "subtle"}
+              color="red"
+              leftSection={<IconTrash style={iconSizes.md} />}
+              aria-label={
+                isConfirmingBulkDelete ? bulkDeleteConfirmationMessage : t("deleteAllNotifications")
+              }
+              title={isConfirmingBulkDelete ? bulkDeleteConfirmationMessage : t("deleteAllNotifications")}
+              loading={isDeletingAll}
+              disabled={deleteNotification.isPending || notificationsQuery.isFetching}
+              onClick={handleDeleteAllNotifications}
+            >
+              {isConfirmingBulkDelete ? t("deleteAllConfirmationPrompt") : t("deleteAllButton")}
+            </Button>
+          )}
+        </Group>
         {failedIntegrations.length > 0 && (
           <Group gap={4} wrap="wrap">
             {failedIntegrations.map((integration) => (
@@ -182,12 +267,9 @@ export default function NotificationsWidget({
                             color="red"
                             aria-label={actionLabel}
                             title={actionLabel}
-                            disabled={deleteNotification.isPending}
+                            disabled={deleteNotification.isPending || isDeletingAll || notificationsQuery.isFetching}
                             onClick={() =>
-                              deleteNotification.mutate({
-                                integrationId: notification.integrationId,
-                                notificationId: notification.id,
-                              })
+                              deleteOneNotification(notification.integrationId, notification.id)
                             }
                           >
                             <IconTrash style={iconSizes.md} />
